@@ -364,8 +364,8 @@ function verify(cub, moves) {
   return isIdentity(applyPath(cub, moves));
 }
 
-const BUDGET_FWD = 1500000;
-const BUDGET_INV = 1500000;
+const BUDGET_FWD = 4500000;
+const BUDGET_INV = 4500000;
 
 function improve(cub, budget) {
   let best = greedySolve(cub);
