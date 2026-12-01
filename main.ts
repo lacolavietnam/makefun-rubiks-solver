@@ -1,4 +1,4 @@
-// Rubik's Cube solver entry for make.fun rubiks-cube-solver-01 (v4).
+// Rubik's Cube solver entry for make.fun rubiks-cube-solver-01 (v5).
 // Kociemba two-phase search with total-length iterative deepening
 // (min2phase-style), run over six configurations of the cube: the three
 // choices of phase-1 axis (the cube rotated so a different axis pair is
@@ -7,16 +7,22 @@
 // all cut off by node counts -- never by the clock -- so two runs on the
 // same input write byte-identical outputs.
 //
-// v4 bounds the worst case hard: one node counter caps ALL search for a
-// cube (greedy + improvement) at TOTAL_NODES, so no instance can burn
-// more than its share of the set's 60 s wall however the draw falls.
-// The budgets are also smaller than v3's (greedy 0.5M per
-// configuration, improvement 5M per cube in equal shares), which the
-// budget curve showed costs only ~1% of score for ~35% less time.
+// v5 keeps v4's search core and its hard worst case, but spends the
+// time v4 left unused. V4 capped every cube at 5.5M nodes (55M for the
+// set, ~25 s measured) to stay structurally clear of the 60 s wall
+// after v3's timeout; the budget curve showed the improvement pass is
+// where the points are (5M -> 727,974 on the practice set, 6M ->
+// 740,829), so v5 solves in two passes. Pass 1 is exactly v4, cube by
+// cube, so every cube is guaranteed a v4-quality solution. Pass 2 then
+// spends what a set-level node pool (SET_NODES) still holds on extra
+// improvement for the cubes with the most headroom, shortest best
+// first. The pool bounds the whole run's search however the draw
+// falls: 60M nodes + ~1.5 s of table building is ~28 s on this
+// machine, inside the 60 s wall with room for a slower grader.
 //
 // The search core keeps the cubie state in flat arrays that are updated
-// in place along the DFS path (apply / undo by the inverse move), so the
-// hot loops allocate nothing.
+// in place along the DFS path (apply / undo by the inverse move), so
+// the hot loops allocate nothing.
 //
 // Cubie model, facelet tables and the six basic turns follow cubejs
 // 1.3.2 (MIT, Copyright (c) 2013-2017 Petri Lehtinen, Copyright (c)
@@ -471,21 +477,28 @@ function verify(cub, moves) {
 }
 
 // ---------- per-cube solve over six configurations ----------
-// Budgets are node counts. TOTAL_NODES is a hard cap on every node a
-// single cube may consume across both phases, so the set's wall time
-// is bounded by 10 x TOTAL_NODES / (nodes per second) + startup on any
-// draw, not just the ones tested: at the ~2.3M nodes/s this core
-// sustains, one cube costs at most ~2.4 s and the whole set ~26 s of
-// the 60 s wall, leaving room for a slower grading machine.
+// Budgets are node counts. Pass 1 reproduces v4 exactly: greedy per
+// configuration, then one improvement pass, all under a hard per-cube
+// cap TOTAL_NODES. Pass 2 (in main) re-enters the improvement pass
+// for the cubes that still have headroom, funded by the set-level
+// pool: the whole run's search is bounded by SET_NODES on any draw,
+// not just the ones tested, and at the ~2.3M nodes/s this core
+// sustains that pool costs at most ~27 s plus ~1.5 s of table
+// building -- inside the 60 s wall with room for a slower machine.
 const GREEDY_NODES = 500000;    // per configuration
-const IMPROVE_NODES = 5000000;  // total improvement budget per cube
-const CHUNK_NODES = 833334;     // equal share per configuration
-const TOTAL_NODES = 5500000;    // hard per-cube cap, both phases
+const IMPROVE_NODES = 5000000;  // pass-1 improvement budget per cube
+const CHUNK_NODES = 833334;     // pass-1 share per configuration
+const CHUNK2_NODES = 1250000;   // pass-2 share per configuration
+const TOTAL_NODES = 5500000;    // pass-1 per-cube cap, both phases
+const SET_NODES = 60000000;     // hard cap on the whole run's search
+const PASS2_BUDGET = 5000000;   // max pass-2 budget for one cube
 
-function solveCube(cub, facelets) {
-  if (isIdentity(cub)) return [];
-  // Build the six configurations: 3 axes x {cube, inverse}. A
-  // configuration solution is mapped back to the original frame.
+let setSpent = 0; // nodes spent so far in this run, all cubes/passes
+
+// A cube's solving state: the six configurations with their greedy
+// bests and phase-1 lower bounds, the overall best, and the nodes
+// this cube has consumed. Kept between the two passes.
+function buildState(cub, facelets) {
   const configs = [];
   for (let ri = 0; ri <= 2; ri++) {
     const rot = ROTS[ri];
@@ -495,93 +508,142 @@ function solveCube(cub, facelets) {
       configs.push({ cub: inv ? invertCubie(rc) : rc, rot, inv, best: null });
     }
   }
-  const toOriginal = (cfg, sol) => {
-    let s = sol;
-    if (cfg.inv) s = invertMoves(s);
-    if (cfg.rot) s = s.map((m) => cfg.rot.invMoveMap[m]);
-    return mergeMoves(s);
-  };
+  const st = { cub, configs, best: null, spent: 0 };
   // Phase-1 lower bound per configuration: no solution of length
   // below it exists in that configuration.
   for (const cfg of configs) {
     cfg.lb = phase1H(twistCoord(cfg.cub.co), flipCoord(cfg.cub.eo), sliceCoord(cfg.cub.ep));
   }
-  let best = null;
-  let cubeSpent = 0; // nodes spent on this cube across both phases
-  // Phase A: greedy solution per configuration.
-  for (const cfg of configs) {
-    if (cubeSpent >= TOTAL_NODES) break;
-    nodes = 0; nodeLimit = Math.min(GREEDY_NODES, TOTAL_NODES - cubeSpent); aborted = false;
-    const sol = searchFirst(cfg.cub, 20, true);
-    nodeLimit = Infinity; aborted = false;
-    cubeSpent += nodes;
-    if (sol) {
-      const cand = toOriginal(cfg, mergeMoves(sol));
-      if (verify(cub, cand)) {
-        cfg.best = cand;
-        if (!best || cand.length < best.length) best = cand;
-      }
-    }
-  }
-  if (!best) {
-    // Paranoia fallback: greedy on the plain cube with whatever of
-    // the cube's node cap remains. Bounded like everything else: an
-    // unanswered instance loses only its own points, while a timeout
-    // loses the whole set's.
-    nodes = 0; nodeLimit = Math.max(0, TOTAL_NODES - cubeSpent); aborted = false;
-    const sol = searchFirst(cub, 20, true);
-    nodeLimit = Infinity; aborted = false;
-    if (sol) best = mergeMoves(sol);
-    return best;
-  }
-  // Phase B: improvement. One pass over the configurations, best
-  // greedy first; each gets an equal share of the node budget (no
-  // restarts). A configuration whose search completes without finding
-  // a shorter solution has proved its best optimal, and its unspent
-  // share rolls on to the next configuration. The pass is bounded by
-  // IMPROVE_NODES and by what the cube's TOTAL_NODES cap has left.
-  const order = configs.filter((c) => c.best).sort((a, b) => a.best.length - b.best.length);
-  const improveBudget = Math.min(IMPROVE_NODES, TOTAL_NODES - cubeSpent);
+  return st;
+}
+function toOriginal(cfg, sol) {
+  let s = sol;
+  if (cfg.inv) s = invertMoves(s);
+  if (cfg.rot) s = s.map((m) => cfg.rot.invMoveMap[m]);
+  return mergeMoves(s);
+}
+
+// One improvement pass over the state's configurations with the
+// given node budget: best greedy first, equal shares of `chunk`,
+// and the unspent share of a configuration that proves its best
+// optimal rolls on to the next. Returns the nodes consumed. The
+// chunk size sets where searches abort, so a pass with a different
+// chunk explores a different frontier than the pass before it.
+function improvePass(st, budget, chunk) {
+  const order = st.configs.filter((c) => c.best).sort((a, b) => a.best.length - b.best.length);
   let carry = 0;
   let spent = 0;
   for (const cfg of order) {
-    if (best.length <= 11 || spent >= improveBudget) break;
-    let target = Math.min(best.length, cfg.best.length) - 1;
+    if (st.best.length <= 11 || spent >= budget) break;
+    let target = Math.min(st.best.length, cfg.best.length) - 1;
     if (target < 11 || target < cfg.lb) continue;
-    const budget = Math.min(CHUNK_NODES + carry, improveBudget - spent);
-    nodes = 0; nodeLimit = budget; aborted = false;
+    const share = Math.min(chunk + carry, budget - spent);
+    nodes = 0; nodeLimit = share; aborted = false;
     while (target >= 11 && target >= cfg.lb && !aborted) {
       const sol = searchFirst(cfg.cub, target, false);
       if (!sol) break;
       const cand = toOriginal(cfg, mergeMoves(sol));
-      if (verify(cub, cand) && cand.length < cfg.best.length) {
+      if (verify(st.cub, cand) && cand.length < cfg.best.length) {
         cfg.best = cand;
-        if (cand.length < best.length) best = cand;
-        target = Math.min(best.length, cfg.best.length) - 1;
+        if (cand.length < st.best.length) st.best = cand;
+        target = Math.min(st.best.length, cfg.best.length) - 1;
       } else break;
     }
     nodeLimit = Infinity; aborted = false;
     spent += nodes;
-    cubeSpent += nodes;
-    carry = Math.max(0, budget - nodes);
+    carry = Math.max(0, share - nodes);
   }
-  return best;
+  st.spent += spent;
+  setSpent += spent;
+  return spent;
+}
+
+// Pass 1 for one cube: v4's solve, unchanged. Greedy per
+// configuration under the per-cube cap, a bounded paranoia fallback
+// if no configuration answers, then the improvement pass.
+function solveFirstPass(st) {
+  const cub = st.cub;
+  if (isIdentity(cub)) { st.best = []; return; }
+  for (const cfg of st.configs) {
+    if (st.spent >= TOTAL_NODES) break;
+    nodes = 0; nodeLimit = Math.min(GREEDY_NODES, TOTAL_NODES - st.spent); aborted = false;
+    const sol = searchFirst(cfg.cub, 20, true);
+    nodeLimit = Infinity; aborted = false;
+    st.spent += nodes;
+    setSpent += nodes;
+    if (sol) {
+      const cand = toOriginal(cfg, mergeMoves(sol));
+      if (verify(cub, cand)) {
+        cfg.best = cand;
+        if (!st.best || cand.length < st.best.length) st.best = cand;
+      }
+    }
+  }
+  if (!st.best) {
+    // Paranoia fallback: greedy on the plain cube with whatever of
+    // the cube's node cap remains. Bounded like everything else: an
+    // unanswered instance loses only its own points, while a timeout
+    // loses the whole set's.
+    nodes = 0; nodeLimit = Math.max(0, TOTAL_NODES - st.spent); aborted = false;
+    const sol = searchFirst(cub, 20, true);
+    nodeLimit = Infinity; aborted = false;
+    st.spent += nodes;
+    setSpent += nodes;
+    if (sol) st.best = mergeMoves(sol);
+    return;
+  }
+  improvePass(st, Math.min(IMPROVE_NODES, TOTAL_NODES - st.spent), CHUNK_NODES);
 }
 
 const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
 // ---------- main ----------
+// Pass 1 solves every cube exactly as v4 did. Pass 2 then spends
+// whatever the set pool has left on extra improvement, shortest
+// best first among the cubes that still have headroom (a best of 17+
+// is at least the scramble length, so a shorter solution is worth
+// real points and plausibly exists), before anything is written.
+// Pass 2 uses a larger per-configuration share (1.25M vs 833k): a
+// search that aborts at one share size never reaches the frontier a
+// differently-sized share reaches, and single-cube experiments found
+// cubes that only the 1.25M share cracks (and vice versa) -- the
+// second pass explores ground the first pass structurally skipped,
+// while never giving anything back.
 buildTables();
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+const states = [];
+for (const id of ids) {
   const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const cub = fromFacelets(facelets);
+  const st = cub !== null ? buildState(cub, facelets) : null;
+  if (st) solveFirstPass(st);
+  states.push({ id, cub, st });
+}
+const headroom = states
+  .filter((e) => e.st && e.st.best && e.st.best.length >= 17)
+  .sort((a, b) => a.st.best.length - b.st.best.length);
+// Pass 2 order: the middle band first (best 18-19), then the 20+
+// cubes, then the 17s. Every cube's par is at most 16, so a best of
+// 18-19 guarantees at least 2-3 moves of headroom, while its target
+// length (17-18) is still shallow enough for a 5M pass to explore
+// meaningfully; the 20+ cubes promise more headroom but their
+// target-19 searches are an order of magnitude larger (v3's 7M
+// passes left them untouched), and a best of 17 is at most 2 above
+// par and often already optimal. Within a band, smallest first.
+const band = (len) => (len >= 18 && len <= 19 ? 0 : len >= 20 ? 1 : 2);
+headroom.sort((a, b) => band(a.st.best.length) - band(b.st.best.length) || a.st.best.length - b.st.best.length);
+for (const e of headroom) {
+  const left = SET_NODES - setSpent;
+  if (left <= 0) break;
+  improvePass(e.st, Math.min(PASS2_BUDGET, left), CHUNK2_NODES);
+}
+for (const e of states) {
   let text = '\n';
-  if (cub !== null) {
-    const sol = solveCube(cub, facelets);
-    if (sol !== null && verify(cub, sol)) text = sol.map(moveName).join(' ') + '\n';
+  if (e.cub !== null && e.st.best !== null && verify(e.cub, e.st.best)) {
+    text = e.st.best.map(moveName).join(' ') + '\n';
   }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), text);
+  mkdirSync(join(O, e.id), { recursive: true });
+  writeFileSync(join(O, e.id, 'solution.txt'), text);
 }
