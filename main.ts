@@ -1,4 +1,4 @@
-// Rubik's Cube solver entry for make.fun rubiks-cube-solver-01 (v3).
+// Rubik's Cube solver entry for make.fun rubiks-cube-solver-01 (v4).
 // Kociemba two-phase search with total-length iterative deepening
 // (min2phase-style), run over six configurations of the cube: the three
 // choices of phase-1 axis (the cube rotated so a different axis pair is
@@ -6,6 +6,13 @@
 // solution first, then a bounded search for strictly shorter solutions,
 // all cut off by node counts -- never by the clock -- so two runs on the
 // same input write byte-identical outputs.
+//
+// v4 bounds the worst case hard: one node counter caps ALL search for a
+// cube (greedy + improvement) at TOTAL_NODES, so no instance can burn
+// more than its share of the set's 60 s wall however the draw falls.
+// The budgets are also smaller than v3's (greedy 0.5M per
+// configuration, improvement 5M per cube in equal shares), which the
+// budget curve showed costs only ~1% of score for ~35% less time.
 //
 // The search core keeps the cubie state in flat arrays that are updated
 // in place along the DFS path (apply / undo by the inverse move), so the
@@ -464,11 +471,16 @@ function verify(cub, moves) {
 }
 
 // ---------- per-cube solve over six configurations ----------
-// Budgets are node counts, tuned so the whole set stays well inside
-// the 60 s wall on the grading machine.
-const GREEDY_NODES = 1000000;   // per configuration
-const IMPROVE_NODES = 7000000; // total improvement budget per cube
-const CHUNK_NODES = 1166667;   // equal share per configuration
+// Budgets are node counts. TOTAL_NODES is a hard cap on every node a
+// single cube may consume across both phases, so the set's wall time
+// is bounded by 10 x TOTAL_NODES / (nodes per second) + startup on any
+// draw, not just the ones tested: at the ~2.3M nodes/s this core
+// sustains, one cube costs at most ~2.4 s and the whole set ~26 s of
+// the 60 s wall, leaving room for a slower grading machine.
+const GREEDY_NODES = 500000;    // per configuration
+const IMPROVE_NODES = 5000000;  // total improvement budget per cube
+const CHUNK_NODES = 833334;     // equal share per configuration
+const TOTAL_NODES = 5500000;    // hard per-cube cap, both phases
 
 function solveCube(cub, facelets) {
   if (isIdentity(cub)) return [];
@@ -495,11 +507,14 @@ function solveCube(cub, facelets) {
     cfg.lb = phase1H(twistCoord(cfg.cub.co), flipCoord(cfg.cub.eo), sliceCoord(cfg.cub.ep));
   }
   let best = null;
+  let cubeSpent = 0; // nodes spent on this cube across both phases
   // Phase A: greedy solution per configuration.
   for (const cfg of configs) {
-    nodes = 0; nodeLimit = GREEDY_NODES; aborted = false;
+    if (cubeSpent >= TOTAL_NODES) break;
+    nodes = 0; nodeLimit = Math.min(GREEDY_NODES, TOTAL_NODES - cubeSpent); aborted = false;
     const sol = searchFirst(cfg.cub, 20, true);
     nodeLimit = Infinity; aborted = false;
+    cubeSpent += nodes;
     if (sol) {
       const cand = toOriginal(cfg, mergeMoves(sol));
       if (verify(cub, cand)) {
@@ -509,9 +524,13 @@ function solveCube(cub, facelets) {
     }
   }
   if (!best) {
-    // Paranoia fallback: unbounded greedy on the plain cube.
-    nodes = 0; nodeLimit = Infinity; aborted = false;
+    // Paranoia fallback: greedy on the plain cube with whatever of
+    // the cube's node cap remains. Bounded like everything else: an
+    // unanswered instance loses only its own points, while a timeout
+    // loses the whole set's.
+    nodes = 0; nodeLimit = Math.max(0, TOTAL_NODES - cubeSpent); aborted = false;
     const sol = searchFirst(cub, 20, true);
+    nodeLimit = Infinity; aborted = false;
     if (sol) best = mergeMoves(sol);
     return best;
   }
@@ -519,15 +538,17 @@ function solveCube(cub, facelets) {
   // greedy first; each gets an equal share of the node budget (no
   // restarts). A configuration whose search completes without finding
   // a shorter solution has proved its best optimal, and its unspent
-  // share rolls on to the next configuration.
+  // share rolls on to the next configuration. The pass is bounded by
+  // IMPROVE_NODES and by what the cube's TOTAL_NODES cap has left.
   const order = configs.filter((c) => c.best).sort((a, b) => a.best.length - b.best.length);
+  const improveBudget = Math.min(IMPROVE_NODES, TOTAL_NODES - cubeSpent);
   let carry = 0;
   let spent = 0;
   for (const cfg of order) {
-    if (best.length <= 11 || spent >= IMPROVE_NODES) break;
+    if (best.length <= 11 || spent >= improveBudget) break;
     let target = Math.min(best.length, cfg.best.length) - 1;
     if (target < 11 || target < cfg.lb) continue;
-    const budget = CHUNK_NODES + carry;
+    const budget = Math.min(CHUNK_NODES + carry, improveBudget - spent);
     nodes = 0; nodeLimit = budget; aborted = false;
     while (target >= 11 && target >= cfg.lb && !aborted) {
       const sol = searchFirst(cfg.cub, target, false);
@@ -541,6 +562,7 @@ function solveCube(cub, facelets) {
     }
     nodeLimit = Infinity; aborted = false;
     spent += nodes;
+    cubeSpent += nodes;
     carry = Math.max(0, budget - nodes);
   }
   return best;
